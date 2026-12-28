@@ -158,3 +158,69 @@ app.get("/api/linkvertise", async (req, res) => {
 // 5. Listen — LAST. Routes registered after this never mount.
 // ============================================================
 app.listen(process.env.PORT || 3000, () => console.log("backend up"));
+app.get("/api/linkvertise", async (req, res) => {
+    const hash = req.query.hash;
+    console.log("LV HIT:", { hash, tokenSet: !!LINKVERTISE_TOKEN });
+
+    if (!hash) return res.status(400).send("No hash provided");
+    if (usedTokens.has(hash)) return res.status(400).send("Hash already used");
+    if (!LINKVERTISE_TOKEN) {
+        return res.status(500).send("LINKVERTISE_TOKEN not set");
+    }
+
+    // Try multiple candidate endpoints — Linkvertise's anti-bypass
+    // verification route is documented in their publisher PDF and
+    // has changed shape between accounts. We log each attempt.
+    const candidates = [
+        // 1. The documented anti-bypass verification path
+        {
+            url: `https://publisher.linkvertise.com/api/v1/anti_bypass/verify?hash=${encodeURIComponent(hash)}`,
+            method: "GET",
+            headers: { "Authorization": LINKVERTISE_TOKEN }
+        },
+        // 2. Alternative with token as query param
+        {
+            url: `https://publisher.linkvertise.com/api/v1/anti_bypass/verify?hash=${encodeURIComponent(hash)}&token=${encodeURIComponent(LINKVERTISE_TOKEN)}`,
+            method: "GET",
+            headers: { "Accept": "application/json" }
+        },
+        // 3. The path you already tried (known 404 on some accounts)
+        {
+            url: `https://publisher.linkvertise.com/api/v1/anti_bypass/check?hash=${encodeURIComponent(hash)}`,
+            method: "GET",
+            headers: { "Authorization": LINKVERTISE_TOKEN }
+        }
+    ];
+
+    for (const c of candidates) {
+        try {
+            const response = await fetch(c.url, { method: c.method, headers: c.headers });
+            const text = await response.text();
+            console.log("LV TRY:", c.method, c.url, "→", response.status, text.slice(0, 300));
+
+            let data = null;
+            try { data = JSON.parse(text); } catch (_) {}
+
+            const ok = response.status === 200 && data &&
+                (data.valid === true || data.success === true ||
+                 data.status === "ok" || data.result === true);
+
+            if (ok) {
+                usedTokens.add(hash);
+                const key = crypto.randomBytes(8).toString("hex").toUpperCase();
+                keys.set(key, { expiresAt: Date.now() + KEY_TTL_MS });
+                return res.send(`
+                <html><body style="background:#111;color:#fff;font-family:sans-serif;text-align:center;padding-top:80px">
+                <h1>Your Key</h1>
+                <h2 style="background:#222;padding:20px;border-radius:10px;display:inline-block">${key}</h2>
+                <p style="color:#aaa">Paste this key into the script.</p>
+                </body></html>
+                `);
+            }
+        } catch (err) {
+            console.log("LV TRY ERROR:", c.url, err.message);
+        }
+    }
+
+    return res.status(400).send("Linkvertise verification failed on all candidate endpoints — check Render Logs for LV TRY lines");
+});
