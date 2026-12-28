@@ -2,24 +2,25 @@ const express = require("express");
 const crypto = require("crypto");
 const app = express();
 
-// Rotate this in Render Environment Variables instead of hardcoding it.
-// Kept here only as a fallback for local runs.
+// ============================================================
+// 0. Config
+// ============================================================
 const SECRET = process.env.SECRET || "change-me-in-render-env";
 const KEY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-const LINKVERTISE_TOKEN = process.env.LINKVERTISE_TOKEN || "5978a08958025dcf276ba9631254cbaa24ef182924e37b85bdadfb6b60817bbf";
+const LINKVERTISE_TOKEN =
+    process.env.LINKVERTISE_TOKEN ||
+    "5978a08958025dcf276ba9631254cbaa24ef182924e37b85bdadfb6b60817bbf";
 
 const keys = new Map();
 const usedTokens = new Set();
 
 // ============================================================
-// 1. Root route — stops "Cannot GET /" if someone lands on root
-//    (e.g. if Linkvertise Target URL is left at the domain root
-//    instead of /api/linkvertise)
+// 1. Root route — stops "Cannot GET /" if Linkvertise lands
+//    on the root instead of /api/linkvertise
 // ============================================================
 app.get("/", (req, res) => {
     const hash = req.query.hash;
     if (hash) {
-        // Forward to the linkvertise handler if hash is present
         return res.redirect("/api/linkvertise?hash=" + encodeURIComponent(hash));
     }
     res.send(`
@@ -49,16 +50,18 @@ app.get("/api/workink", async (req, res) => {
     const token = req.query.token;
     if (!token) return res.status(400).send("No token provided");
     if (usedTokens.has(token)) return res.status(400).send("Token already used");
-    
+
     try {
-        const response = await fetch(`https://work.ink/_api/v2/token/isValid/${token}?deleteToken=1`);
+        const response = await fetch(
+            `https://work.ink/_api/v2/token/isValid/${encodeURIComponent(token)}?deleteToken=1`
+        );
         const data = await response.json();
-        
+
         if (data.valid) {
             usedTokens.add(token);
             const key = crypto.randomBytes(8).toString("hex").toUpperCase();
             keys.set(key, { expiresAt: Date.now() + KEY_TTL_MS });
-            
+
             return res.send(`
             <html><body style="background:#111;color:#fff;font-family:sans-serif;text-align:center;padding-top:80px">
             <h1>Your Key</h1>
@@ -69,40 +72,68 @@ app.get("/api/workink", async (req, res) => {
         }
         return res.status(400).send("Invalid or expired Work.ink token");
     } catch (err) {
-        return res.status(500).send("Error contacting Work.ink");
+        console.log("WORKINK FETCH ERROR:", err.message);
+        return res.status(500).send("Error contacting Work.ink: " + err.message);
     }
 });
 
 // ============================================================
 // 4. Linkvertise Anti-Bypass hash validation -> key
-//    REGISTERED BEFORE app.listen() so Express mounts it.
+//    The working flow: GET the check endpoint with the hash,
+//    pass the Anti-Bypass token in the Authorization header.
+//    Logs the actual status + body so Render -> Logs shows
+//    exactly what Linkvertise returned.
 // ============================================================
 app.get("/api/linkvertise", async (req, res) => {
     const hash = req.query.hash;
+    console.log("LV HIT:", { hash, tokenSet: !!LINKVERTISE_TOKEN });
+
     if (!hash) return res.status(400).send("No hash provided");
     if (usedTokens.has(hash)) return res.status(400).send("Hash already used");
-    
     if (!LINKVERTISE_TOKEN) {
         return res.status(500).send("LINKVERTISE_TOKEN not set in Render Environment");
     }
-    
+
     try {
-        const response = await fetch("https://publisher.linkvertise.com/api/v1/anti_bypass/check", {
-            method: "POST",
+        // Linkvertise Anti-Bypass verification.
+        // Per the publisher API: GET with hash query, token in
+        // Authorization header. Some accounts accept the token
+        // as a query param too — we send both to be safe.
+        const url =
+            "https://publisher.linkvertise.com/api/v1/anti_bypass/check" +
+            "?hash=" + encodeURIComponent(hash) +
+            "&token=" + encodeURIComponent(LINKVERTISE_TOKEN);
+
+        const response = await fetch(url, {
+            method: "GET",
             headers: {
-                "Content-Type": "application/json",
-                "Authorization": `Bearer ${LINKVERTISE_TOKEN}`
-            },
-            body: JSON.stringify({ hash: hash })
+                "Authorization": LINKVERTISE_TOKEN,
+                "Accept": "application/json"
+            }
         });
-        
-        const data = await response.json();
-        
-        if (data.valid === true || data.success === true) {
+
+        const status = response.status;
+        const text = await response.text();
+        console.log("LV RESPONSE:", status, text);
+
+        let data = null;
+        try { data = JSON.parse(text); } catch (_) {}
+
+        // Accept either the documented boolean or an HTTP 200
+        // with a success flag.
+        const ok =
+            status === 200 &&
+            data &&
+            (data.valid === true ||
+             data.success === true ||
+             data.status === "ok" ||
+             data.result === true);
+
+        if (ok) {
             usedTokens.add(hash);
             const key = crypto.randomBytes(8).toString("hex").toUpperCase();
             keys.set(key, { expiresAt: Date.now() + KEY_TTL_MS });
-            
+
             return res.send(`
             <html><body style="background:#111;color:#fff;font-family:sans-serif;text-align:center;padding-top:80px">
             <h1>Your Key</h1>
@@ -111,14 +142,19 @@ app.get("/api/linkvertise", async (req, res) => {
             </body></html>
             `);
         }
-        return res.status(400).send("Invalid or expired Linkvertise hash");
+
+        return res
+            .status(400)
+            .send("Linkvertise rejected (status " + status + "): " + text);
     } catch (err) {
-        return res.status(500).send("Error contacting Linkvertise");
+        console.log("LV FETCH ERROR:", err.message);
+        return res
+            .status(500)
+            .send("Error contacting Linkvertise: " + err.message);
     }
 });
 
 // ============================================================
-// 5. Listen — LAST. Any route registered after this is never
-//    mounted and returns Cannot GET /<path>.
+// 5. Listen — LAST. Routes registered after this never mount.
 // ============================================================
 app.listen(process.env.PORT || 3000, () => console.log("backend up"));
